@@ -8,16 +8,12 @@ PANSOU_HOST=${PANSOU_HOST:-127.0.0.1}
 PANSOU_PORT=${PANSOU_PORT:-8888}
 HEALTH_CHECK_TIMEOUT=${HEALTH_CHECK_TIMEOUT:-10}
 
-# nginx 实际监听端口：优先读取 start.sh 写入的端口文件；
-# 文件存在但内容为空时同样回退（原实现 `elif [ ! -z "$NGINX_PORT" ]` 分支
-# 在文件存在的场景永远走不到，空内容会直接导致 curl 打到 http://localhost:/）
-NGINX_PORT_FILE=/app/data/conf/nginx_port
-if [ -f "$NGINX_PORT_FILE" ]; then
-    NGINX_PORT=$(tr -d '[:space:]' < "$NGINX_PORT_FILE")
-fi
-if [ -z "$NGINX_PORT" ]; then
-    NGINX_PORT=8080
-fi
+# nginx 监听端口：直接读环境变量。
+# 端口策略已改为固定默认 8080（或部署方显式配置 NGINX_PORT），
+# start.sh 不再自动换端口，故无需端口文件同步；
+# HEALTHCHECK 进程继承 Dockerfile ENV 与 docker run -e 注入的值，两者一致。
+# 注意必须用 :-${} 而不是 :- 赋值给已存在的变量，否则会覆盖继承来的配置值
+NGINX_PORT=${NGINX_PORT:-8080}
 
 # 检查nginx进程是否存在
 # 不用 pgrep：nginx:alpine 未安装 procps（busybox 不提供 pgrep），

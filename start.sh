@@ -22,8 +22,6 @@ export HEALTH_CHECK_RETRIES=${HEALTH_CHECK_RETRIES:-3}
 export NGINX_PORT=${NGINX_PORT:-8080}
 export NGINX_SSL_PORT=${NGINX_SSL_PORT:-8443}
 
-# （端口写入文件的操作放在下方 mkdir 之后，目录先于文件存在）
-
 echo "========================================"
 echo "正在启动PanSou服务"
 echo "========================================"
@@ -44,10 +42,6 @@ mkdir -p /app/data/cache \
          /app/data/ssl \
          /app/data/conf \
          /app/data/run
-
-# 把实际端口写入文件：HEALTHCHECK 进程不继承本脚本的环境变量，
-# healthcheck.sh 通过此文件获知 nginx 真实监听端口
-echo "$NGINX_PORT" > /app/data/conf/nginx_port
 
 # nginx 临时目录（rootfs只读时必须可写；放宽权限让 worker 进程也能写入）
 mkdir -p /app/data/tmp/nginx/client_body \
