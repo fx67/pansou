@@ -7,19 +7,36 @@ FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
 
 WORKDIR /build
 
+# 前端源码位于 web/，构建上下文为仓库根目录
 # 先只复制依赖清单，充分利用 Docker 层缓存
-COPY package.json package-lock.json ./
+COPY web/package.json web/package-lock.json ./
 RUN npm ci
 
 # 复制源码并构建，产物只出现在 /build/dist
-COPY . .
+COPY web/ ./
 RUN npm run build
 
-########## 阶段2：上游后端二进制 ##########
-# 直接引用上游官方镜像（多架构），后端二进制位于其 /app/pansou。
-# 注：曾用 ARG + FROM 展开以便固定版本，但部分构建器（如 deplexo）
-# 不展开 FROM 前的全局 ARG，故改为写死镜像名；需要固定版本时直接改这一行。
-FROM ghcr.io/fish2018/pansou:latest AS pansou-backend
+########## 阶段2：源码构建后端 ##########
+# 原方案是 FROM ghcr.io/fish2018/pansou:latest 借上游镜像取二进制，
+# 现改为从仓库内 api/ 源码构建：不依赖外部镜像，PORT→PANSOU_PORT 的重命名
+# （见 api/config/config.go）能立即生效，且版本完全由本仓库代码决定。
+# 同样用 --platform=$BUILDPLATFORM + Go 交叉编译，多架构构建无需 QEMU 模拟。
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS backend-builder
+
+WORKDIR /src
+
+# 先只复制依赖清单下载模块，源码改动不会击穿模块缓存层
+COPY api/go.mod api/go.sum ./
+RUN go mod download
+
+# 复制源码并构建
+COPY api/ ./
+
+# buildx 自动传入的目标平台（amd64/arm64…）；
+# 旧版 docker 构建器不传该值时为空，go 会退回构建机原生架构（等价于本机构建）
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -ldflags="-s -w -extldflags '-static'" -o pansou .
 
 ########## 阶段3：运行镜像 ##########
 FROM nginx:alpine
@@ -58,9 +75,8 @@ ENV HEALTH_CHECK_RETRIES=3
 # 创建应用目录（所有构建产物与数据统一放在/app下）
 WORKDIR /app
 
-# 后端二进制：从上游官方镜像阶段复制（位于/app/pansou，见fish2018/pansou的Dockerfile）
-# buildx 构建多架构时，FROM 会自动为目标平台解析对应架构的镜像
-COPY --from=pansou-backend /app/pansou /app/pansou
+# 后端二进制：来自阶段2的源码构建产物（/src/pansou，静态链接，无运行时依赖）
+COPY --from=backend-builder /src/pansou /app/pansou
 
 # 前端构建产物：来自阶段1，只写入/app/frontend/dist
 COPY --from=frontend-builder /build/dist /app/frontend/dist/

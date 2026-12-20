@@ -231,8 +231,10 @@ func UpdateDefaultConcurrency(pluginCount int) {
 }
 
 // 从环境变量获取服务端口，如果未设置则使用默认值
+// 变量名用 PANSOU_PORT 而非通用的 PORT：部分部署平台（如 deplexo）会向容器
+// 注入自己的 PORT，通用名会造成冲突，导致后端被迫监听平台分配的端口。
 func getPort() string {
-	port := os.Getenv("PORT")
+	port := os.Getenv("PANSOU_PORT")
 	if port == "" {
 		return "8888"
 	}
