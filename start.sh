@@ -15,34 +15,12 @@ export HEALTH_CHECK_RETRIES=${HEALTH_CHECK_RETRIES:-3}
 
 # nginx 监听端口：必须用非特权端口（>1024）！
 # deplexo 平台容器剥离了 CAP_NET_BIND_SERVICE，即使 root 也无法绑定 80/443。
-# 且平台疑似共享网络命名空间，固定端口可能被邻居占用（Address in use）。
-# 若 NGINX_PORT 未显式配置，启动时从候选端口中探测第一个可用的。
-export NGINX_PORT=${NGINX_PORT:-}
+# 平台疑似共享网络命名空间，固定端口可能被邻居占用（Address in use）。
+# 策略：端口固定为 8080（可用 NGINX_PORT 显式覆盖），不做候选端口扫描、
+# 不做被占后换端口降级——被占用时打印占用者提示后直接报错退出，
+# 由部署方改 NGINX_PORT 重新部署。避免对外端口漂移导致访问方摸不着头脑。
+export NGINX_PORT=${NGINX_PORT:-8080}
 export NGINX_SSL_PORT=${NGINX_SSL_PORT:-8443}
-
-# 端口探测：给定候选列表，返回第一个可绑定（未被占用）的端口
-find_free_port() {
-    local candidates="$1"
-    local p
-    for p in $candidates; do
-        # 用 bash 内建 /dev/tcp 试连接：能连上=被占用，连不上=可能空闲
-        if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-            exec 3>&- 3<&-
-            continue  # 被占用，试下一个
-        fi
-        echo "$p"
-        return 0
-    done
-    return 1
-}
-
-if [ -z "$NGINX_PORT" ]; then
-    NGINX_PORT=$(find_free_port "8080 8081 8082 9090 18080") || {
-        echo "❌ 错误: 候选端口 8080 8081 8082 9090 18000 全部被占用"
-        exit 1
-    }
-    echo "ℹ 8080 被占用，nginx 将使用端口 ${NGINX_PORT}"
-fi
 
 # （端口写入文件的操作放在下方 mkdir 之后，目录先于文件存在）
 
@@ -484,8 +462,9 @@ echo "========================================"
 echo "启动Nginx服务..."
 
 # 绑定前检查 NGINX_PORT 是否被占用
-# 平台疑似共享网络命名空间：占用者PID不可见（netstat 显示 "-"），
-# 无法 pkill。被占时先探测占用者身份（curl 看响应），再自动降级到空闲端口。
+# 平台疑似共享网络命名空间：占用者PID不可见（netstat 显示 "-"），无法 pkill。
+# 被占时探测并打印占用者身份（HTTP 响应头/内容）便于排查，然后直接报错退出，
+# 不做自动降级换端口——避免对外暴露的端口与平台配置漂移，导致访问方摸不着头脑。
 port_is_busy() {
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3>&- 3<&-; return 0; } || return 1
 }
@@ -498,25 +477,9 @@ if [ -n "$NGINX_PORT" ] && port_is_busy "$NGINX_PORT"; then
     curl -s --max-time 3 "http://127.0.0.1:${NGINX_PORT}/" 2>&1 | head -c 300 || true
     echo ""
     echo "--- 探测结束 ---"
-
-    # 自动降级：从候选端口选一个空闲的，重新生成配置
-    NEW_PORT=""
-    for p in 18080 18081 28080 9090; do
-        if ! port_is_busy "$p"; then
-            NEW_PORT=$p
-            break
-        fi
-    done
-    if [ -z "$NEW_PORT" ]; then
-        echo "❌ 候选降级端口也全部被占用，放弃启动"
-        netstat -tlnp 2>/dev/null || true
-        exit 1
-    fi
-    echo "⚠ nginx 改用降级端口 ${NEW_PORT}（原 ${NGINX_PORT} 被占）"
-    NGINX_PORT=$NEW_PORT
-    # 重新生成配置（监听端口变了）：改 listen 行（不动 ssl 那行）
-    sed -i "s/^\( *listen \)[0-9]*; /\1${NGINX_PORT}; /; s/^\( *listen \)[0-9]*;$/\1${NGINX_PORT};/" "$NGINX_CONF"
-    echo "$NGINX_PORT" > /app/data/conf/nginx_port
+    echo "❌ 端口 ${NGINX_PORT} 被占用，拒绝启动。请为容器显式设置空闲的 NGINX_PORT 后重新部署"
+    netstat -tln 2>/dev/null | head -20 || true
+    exit 1
 fi
 
 exec nginx -c "$NGINX_CONF" -g "daemon off;"

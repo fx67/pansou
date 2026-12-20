@@ -25,9 +25,13 @@ FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS backend-builder
 
 WORKDIR /src
 
+# 禁止 go 在版本不匹配时联网下载新工具链（构建可复现；
+# 若 go.mod 要求高于镜像内版本会直接报错而非静默下载）
+ENV GOTOOLCHAIN=local
+
 # 先只复制依赖清单下载模块，源码改动不会击穿模块缓存层
 COPY api/go.mod api/go.sum ./
-RUN go mod download
+RUN go mod download && go mod verify
 
 # 复制源码并构建
 COPY api/ ./
@@ -36,7 +40,7 @@ COPY api/ ./
 # 旧版 docker 构建器不传该值时为空，go 会退回构建机原生架构（等价于本机构建）
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-    go build -ldflags="-s -w -extldflags '-static'" -o pansou .
+    go build -trimpath -ldflags="-s -w -extldflags '-static'" -o pansou .
 
 ########## 阶段3：运行镜像 ##########
 FROM nginx:alpine
@@ -62,10 +66,22 @@ ENV ENABLED_PLUGINS=dyyjpro,duoduo,feikuai,gaoqing888,gying,hdmoli,haitunsou,hun
 ENV CHANNELS=tgsearchers7,Aliyun_4K_Movies,yunpanx,yp123pan,yunpanxunlei,tianyifc,peccxinpd,gotopan,PanjClub,baicaoZY,MCPH02,MCPH03,bdwpzhpd,Q66Share,ucwpzy,shareAliyun,Quark_Movies,XiangxiuNBB,ucquark,xx123pan,yingshifenxiang123,zyfb123,Lsp115,taoxgzy,Channel_Shares_115,vip115hot,wp123zy,yunpan139,yunpan189,yunpanuc,yydf_hzl,leoziyuan,yoyokuakeduanju,TG654TG,QukanMovie,yeqingjie_GJG666,movielover8888_film3,Baidu_netdisk,D_wusun,FLMdongtianfudi,KaiPanshare,rjyxfx,PikPak_Share_Channel,newproductsourcing,QuarkFree,yunpanNB,kkdj001,xxzlzn,pxyunpanxunlei,jxwpzy,kuakedongman,xiangnikanj,solidsexydoll,guoman4K,zdqxm,kduanju,cilidianying,CBduanju,SharePanFilms,dzsgx,BooksRealm,douerpan,Netdisk_Movies,yunpanquark,ciliziyuanku,jzmm_123pan,wpan8,mqte5,regengguangya,regeng115,regeng123,yy80986098,pan_guangya,guangyapan_episode,guangya_hdhive,guangyapindao,quark_res,domgmingapk,dianying4k,tgbokee,ucshare,gokuapan,WFYSFX03,gimy100,gimy115iso,fcij5,xvth5,xuexiziliaobaibaoku,phzvip,jdbigdiscount,youxigs,zhoulanziyuan,seedhub_pro,jnjy_5,xxziliao,wpzyk,ruanjianfenxiang77,jpnd5,XunLeiPinDao,a123fxme,WPpindao,kuyupan,djya5,zh_vip,gdsharing,guangyaya2026,alyp_17362,baidyunpan,yunpans,rbzhwpzy,Panzi88com
 
 # 默认性能配置
+# 注：MAX_CONCURRENCY/MAX_PAGES 后端源码并不读取（实际生效的是 CONCURRENCY，
+# 未设置时按 频道数+插件数+10 自动计算），保留仅作占位说明
 ENV CACHE_ENABLED=true
 ENV CACHE_TTL=60
 ENV MAX_CONCURRENCY=200
 ENV MAX_PAGES=30
+
+# 异步插件配置（与上游 api/Dockerfile 对齐；后端代码默认即为此值，显式声明便于调优）
+ENV ASYNC_PLUGIN_ENABLED=true
+ENV ASYNC_RESPONSE_TIMEOUT=4
+ENV ASYNC_MAX_BACKGROUND_WORKERS=20
+ENV ASYNC_MAX_BACKGROUND_TASKS=100
+ENV ASYNC_CACHE_TTL_HOURS=1
+
+# 认证默认关闭（如需启用：AUTH_ENABLED=true + AUTH_USERS=user:pass + AUTH_JWT_SECRET）
+ENV AUTH_ENABLED=false
 
 # 健康检查配置
 ENV HEALTH_CHECK_INTERVAL=30
@@ -92,12 +108,30 @@ RUN mkdir -p /app/data/cache \
              /app/data/logs/nginx \
              /app/data/ssl
 
+# 镜像元数据（构建时用 --build-arg 注入；部分构建器不展开 FROM 前的全局 ARG，
+# 故声明在阶段内部。留空不影响构建）
+ARG VERSION=dev
+ARG BUILD_DATE=unknown
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.title="PanSou Web" \
+      org.opencontainers.image.description="PanSou 前后端一体化镜像（nginx + Go 后端，源码构建）" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.source="https://github.com/fish2018/pansou"
+
 # 健康检查（检查nginx和后端）
-HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+# start-period 必须覆盖最坏冷启动：start.sh 等待后端端口监听最长 120 秒
+# （插件初始化），之后才拉起 nginx；此期间健康检查失败不应计入，
+# 否则 autoheal 类平台会在冷启动阶段误杀容器
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
   CMD /app/healthcheck.sh || exit 1
 
 # 暴露端口
-EXPOSE 80 443
+# 实际监听端口由 start.sh 的 NGINX_PORT 决定（平台剥离 CAP_NET_BIND_SERVICE，
+# 无法绑定 80/443，默认从 8080 起探测）；EXPOSE 仅作元数据声明，
+# 平台按端口映射规则将外部流量导向容器内实际监听端口
+EXPOSE 80 443 8080 8443
 
 # 设置卷挂载点（只挂载/app/data，所有数据都在这里）
 VOLUME ["/app/data"]

@@ -1,26 +1,48 @@
 # 构建上下文为仓库根目录（根 Dockerfile 同时构建 web/ 前端与 api/ 后端）
-# 仅排除"进入上下文会拖慢构建或污染镜像"的内容，
-# 不能宽泛排除 *.md / docs（上游 api/.dockerignore 那种写法是为 api 单独上下文设计的）
+# 规则：只排除"必然无用或有害"的文件；路径一律显式写清，
+# 不使用 **/cache、*.md 这类宽泛模式——api/util/cache 是真实源码目录，
+# 宽泛模式会把它一起排掉导致编译失败。
 
-# 版本库与本地开发产物
+# ===== 版本库与本地工具配置 =====
 .git
-.gitignore
+.claude
+Dockerfile
+.dockerignore
+**/.gitignore
+**/.github
+**/.vscode
+**/.idea
 **/.DS_Store
-.idea
-.vscode
+**/Thumbs.db
 
-# 前端：本地依赖与构建产物（镜像内由 npm ci / vite build 重新生成）
+# ===== 前端（web/）=====
+# 依赖与构建产物：镜像内由 npm ci / vite build 重新生成
 web/node_modules
 web/dist
+web/dist-ssr
+web/coverage
+web/.nyc_output
+web/npm-debug.log*
+web/yarn-error.log*
+# vite 本地环境变量（可能含密钥）。当前 vite.config.js 未读取任何
+# import.meta.env 变量，排除不影响构建产物
+web/.env
+web/.env.*
+web/*.local
 
-# 后端：本地编译残留（镜像内由 go build 重新生成；
-# 若混入 Windows 的 pansou.exe 只会白白增大上下文）
+# ===== 后端（api/）=====
+# 本地编译残留（镜像内由 go build 重新生成）
 api/pansou
-api/pansou.exe
+api/pansou-*
+api/*.exe
+# 后端运行时默认写 ./cache、./logs（相对 WORKDIR），源码树里不应存在
+api/cache
+api/logs
 
-# 运行期数据目录（若曾在仓库根下直接跑过容器）
-data
-
-# 本文件与 CI 配置不需要进上下文（Dockerfile 由构建器单独处理）
-.github
-.dockerignore
+# ===== 仓库根可能出现的运行残留 =====
+pansou
+pansou-*
+pansou.exe
+*.log
+data/
+ssl/
